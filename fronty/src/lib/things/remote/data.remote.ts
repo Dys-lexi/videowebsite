@@ -32,14 +32,22 @@ export const thumbnail = query(v.string(), async (url) => {
 });
 
 
-export const morevideos =  query(v.number(), async (mostrecentindex) => {
+export const morevideos =  query(
+	v.object({
+		mostrecentindex: v.number(),
+		// Active filters keyed by db column (see /filterlist). Absent/empty means
+		// no filtering; forwarded verbatim as extra keys in the request body,
+		// which is exactly what /videonames reads them back out of.
+		filters: v.optional(v.record(v.string(), v.any()))
+	}),
+	async ({ mostrecentindex, filters }) => {
 	let status = 500;
 
     try {
         // console.log(`${API_URL}/thumbnail/${url}`)
 		const response = await fetch(`${API_URL}/videonames`, {
 			method: 'POST',
-						body: JSON.stringify({ mostrecentindex }),
+						body: JSON.stringify({ mostrecentindex, ...(filters ?? {}) }),
 				headers: { 'Content-Type': 'application/json' }
 		});
 
@@ -80,6 +88,53 @@ export const durations = query(async () => {
         return { durations: null, statuscode: status };
 	}
 });
+
+export const filters = query(async () => {
+	let status = 500;
+
+    try {
+        // console.log(`${API_URL}/thumbnail/${url}`)
+		const response = await fetch(`${API_URL}/filterlist`, {
+			method: 'GET'
+		});
+
+		status = response.status;
+
+		if (!response.ok) {
+            return { filters: null, statuscode: status };
+		}
+  
+		// console.log(await response.json())
+
+		return { filters: (await response.json()), statuscode: status };
+	} catch {
+        return { filters: null, statuscode: status };
+	}
+});
+
+// Just the filter categories (key + label), no values. Cheap and DB-free, so
+// it can be awaited (blocking) in page.server.ts to render a placeholder filter
+// bar before the heavier /filterlist finishes loading on the client.
+export const filtertypes = query(async () => {
+	let status = 500;
+
+	try {
+		const response = await fetch(`${API_URL}/filtertypes`, {
+			method: 'GET'
+		});
+
+		status = response.status;
+
+		if (!response.ok) {
+			return { filtertypes: null, statuscode: status };
+		}
+
+		return { filtertypes: (await response.json()), statuscode: status };
+	} catch {
+		return { filtertypes: null, statuscode: status };
+	}
+});
+
 
 
 export const getmoredetail = query(v.string(), async (url) => {

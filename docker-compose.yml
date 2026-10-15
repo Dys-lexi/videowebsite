@@ -15,6 +15,7 @@ services:
           propagation: rshared
       - ./templates:/app/templates:ro
       - ./app.py:/app/app.py:ro
+      - ./defs.py:/app/defs.py:ro
       - ./data:/app/data
     environment:
       - FLASK_ENV=development

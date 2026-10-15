@@ -2,6 +2,7 @@ import os
 import subprocess
 import json
 import sqlite3
+from defs import *
 import threading
 import random
 from datetime import datetime
@@ -861,21 +862,50 @@ def getjustnames():
 
     return list(map(lambda x: x.name ,VIDEOS_DIR.rglob("*"))) 
 
-def get_video_files_names(index,requestcount):
-    """Scan videos directory and return list of video files with metadata"""
+def get_video_files_names(index,requestcount,filters=None):
+    """Return a page of clip names, newest first, optionally restricted to
+    clips containing at least one kill/death matching every active filter.
+
+    filters is the raw /videonames body; recognised filter columns constrain
+    the result (null/absent = wildcard) while other keys (mostrecentindex) are
+    ignored. See _build_filter_clause for the matching semantics."""
     if not index: return []
     if not VIDEOS_DIR.exists():
         return []
+    where, params = _build_filter_clause(filters)
     conn = sqlite3.connect(str(DB_PATH), timeout=10.0)
     c = conn.cursor()
-    c.execute("SELECT MAX (id), MIN(timestamp) FROM videos")
+    c.execute(f"SELECT MAX (id), MIN(timestamp) FROM videos{where}", params)
     neatthings = c.fetchone()
-    offset = not index + 1 and "0" or neatthings[0] -index
-    c.execute(f"SELECT name, MIN(timestamp) AS timestamp, MIN(id) AS id FROM videos GROUP BY name ORDER BY id DESC LIMIT {requestcount} OFFSET {offset}")
+    # No row satisfies the filters -> an empty page. Skip the on-disk fallback
+    # below, which can't honour filters and would leak unrelated clips.
+    if where and neatthings[0] is None:
+        conn.close()
+        return []
+    # Keyset pagination by clip id: each page returns the next block of clips
+    # strictly older (lower MIN(id)) than the last one the client already has,
+    # newest first. The first page (index == -1) starts just above the newest id.
+    # This tiles the whole list with no gaps or repeats - unlike an OFFSET counted
+    # in kill-rows applied over a GROUP BY name, which skipped ~half the clips.
+    bound = ((neatthings[0] or 0) + 1) if index == -1 else index
+    c.execute(
+        f"SELECT name, MIN(timestamp) AS timestamp, MIN(id) AS id FROM videos{where} "
+        f"GROUP BY name HAVING MIN(id) < ? ORDER BY MIN(id) DESC LIMIT ?",
+        (*params, bound, requestcount),
+    )
     a = list(map(lambda x: {"url":x[0],"name":f"{x[0]}.mp4","timetaken":x[1],"id":x[2] },c.fetchall()))
-    if not a:
+    conn.close()
+    # Legacy on-disk fallback: pre-DB video files (older than the earliest DB
+    # clip) are surfaced once an unfiltered page runs out of DB clips - i.e. once
+    # keyset paging has walked past the oldest clip, so `a` is empty. With correct
+    # keyset paging this happens exactly once, at the true end of the list: these
+    # fallback rows carry id 0, so the client's next request arrives with index 0
+    # (caught by the `if not index` guard at the top) and paging stops cleanly.
+    # (The old kill-row OFFSET made `a` go empty early/repeatedly, which is what
+    # re-returned this listing mid-scroll and duplicated already-shown clips.)
+    if not a and not where:
         return list(filter(lambda x: int(x["timetaken"]) < float(neatthings[1]), map(lambda x: {"id":0,"url":x.name,"name":x.name,"timetaken":int(x.stat().st_mtime)} ,VIDEOS_DIR.rglob("*"))))
-        
+
     return a
 
 def group_videos_by_date(videos):
@@ -982,9 +1012,13 @@ def api_videos():
 
 @app.route('/videonames',methods = ["POST"])
 def api_videos_names():
-    
-    """API endpoint returning videos grouped by date"""
-    return get_video_files_names(request.get_json()["mostrecentindex"],200)
+    """Return a page of clip names, optionally filtered.
+
+    Body: {"mostrecentindex": <id>, "<column>": <value|[values]|null>, ...}.
+    Each recognised filter column (see /filterlist) narrows the results; a
+    clip is returned when any one of its kills/deaths matches all filters."""
+    body = request.get_json()
+    return get_video_files_names(body["mostrecentindex"], 200, body)
 
 
 @app.route('/durations')
@@ -1107,6 +1141,170 @@ def migrate_unwrap_json_columns_sql():
     conn.commit()
     conn.close()
 
+# ---------------------------------------------------------------------------
+# /filterlist: describe the filters the UI can offer over the kill log.
+#
+# Each filter is one column of the videos table.  We only ever return values
+# that actually appear in the DB (so the UI never offers a filter that matches
+# nothing) and resolve every raw stored value into a human label via the
+# lookup tables in defs.py.  The "value" in each option is the raw DB value the
+# frontend sends back to filter by; "label" is what it displays.
+# ---------------------------------------------------------------------------
+
+def _titan_label(v):
+    # attacker/victimtitan is a titan class id, or 0/NULL when the player was
+    # an on-foot pilot rather than in a titan.
+    if v in (None, 0, "0", ""):
+        return "Pilot"
+    return TITAN_NAMES.get(str(v).lower(), str(v))
+
+
+def _map_label(v):
+    return MAP_NAME_TABLE.get(v, str(v))
+
+
+def _weapon_label(v):
+    if v in (None, 0, "0", ""):
+        return None  # no weapon recorded -> not a useful filter option
+    return WEAPON_NAMES.get(str(v), str(v))
+
+
+def _kill_label(v):
+    # localisattacker: 1 = the local player got the kill, 0 = they died.
+    return "Kills" if v in (1, "1", True) else "Deaths"
+
+
+# Plain value columns: (db column, display label, value->label resolver).
+FILTER_COLUMNS = [
+    ("localisattacker", "Kill / Death", _kill_label),
+    ("map", "Map", _map_label),
+    ("attackertitan", "Attacker titan", _titan_label),
+    ("victimtitan", "Victim titan", _titan_label),
+    ("attackerweaponname", "Weapon", _weapon_label),
+]
+
+# uid columns resolve to a player name from a companion name column.  A uid can
+# appear under several names over time (renames), so we keep the most-used one.
+UID_FILTER_COLUMNS = [
+    ("attackeruid", "Attacker", "attackername"),
+    ("victimuid", "Victim", "victimname"),
+]
+
+# The columns a /videonames request is allowed to filter on - exactly the keys
+# /filterlist advertises. Anything else in the request body (e.g.
+# mostrecentindex) is ignored, which also keeps the column names hard-coded and
+# safe to splice into SQL.
+FILTERABLE_COLUMNS = frozenset(
+    [col for col, _label, _resolve in FILTER_COLUMNS]
+    + [col for col, _label, _name in UID_FILTER_COLUMNS]
+)
+
+
+def _build_filter_clause(filters):
+    """Turn a /videonames request body into a parameterised WHERE fragment.
+
+    Only keys naming a known filterable column count; a value of None (or a
+    missing key) is a wildcard and adds no constraint. A list value matches any
+    of its entries (IN), a scalar matches exactly (=). Constraints are ANDed, so
+    each surviving row is a single kill/death satisfying every active filter -
+    grouping the result by clip name then yields clips with at least one match.
+    Returns ("", []) when nothing is constrained."""
+    conditions, params = [], []
+    for col, value in (filters or {}).items():
+        if col not in FILTERABLE_COLUMNS or value is None:
+            continue
+        if isinstance(value, (list, tuple)):
+            vals = [v for v in value if v is not None]
+            if not vals:
+                continue
+            conditions.append(f"{col} IN ({', '.join(['?'] * len(vals))})")
+            params.extend(vals)
+        else:
+            conditions.append(f"{col} = ?")
+            params.append(value)
+    clause = (" WHERE " + " AND ".join(conditions)) if conditions else ""
+    return clause, params
+
+
+@app.route("/filterlist")
+def filterlist():
+    """Return every filter the UI can offer, each with the distinct values
+    present in the videos table and a resolved display label."""
+    conn = sqlite3.connect(str(DB_PATH), timeout=10.0)
+    c = conn.cursor()
+    existing = {row[1] for row in c.execute("PRAGMA table_info(videos)")}
+    filters = []
+
+    for col, label, resolve in FILTER_COLUMNS:
+        if col not in existing:
+            continue
+        try:
+            rows = c.execute(
+                f"SELECT {col}, COUNT(*) FROM videos "
+                f"WHERE {col} IS NOT NULL GROUP BY {col}"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            continue
+        options = []
+        for value, count in rows:
+            display = resolve(value)
+            if display is None:
+                continue
+            options.append({"value": value, "label": display, "count": count})
+        options.sort(key=lambda o: str(o["label"]).lower())
+        filters.append({"key": col, "label": label, "options": options})
+
+    for col, label, name_col in UID_FILTER_COLUMNS:
+        if col not in existing or name_col not in existing:
+            continue
+        try:
+            rows = c.execute(
+                f"SELECT {col}, {name_col}, COUNT(*) FROM videos "
+                f"WHERE {col} IS NOT NULL GROUP BY {col}, {name_col}"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            continue
+        # uid -> [most-used name, its count, total kills across all names]
+        best = {}
+        for uid, name, count in rows:
+            cur = best.get(uid)
+            total = (cur[2] if cur else 0) + count
+            if cur is None or count > cur[1]:
+                best[uid] = [name, count, total]
+            else:
+                cur[2] = total
+        options = [
+            {
+                "value": uid,
+                "label": name if name not in (None, "") else str(uid),
+                "count": total,
+            }
+            for uid, (name, _count, total) in best.items()
+        ]
+        options.sort(key=lambda o: str(o["label"]).lower())
+        filters.append({"key": col, "label": label, "options": options})
+
+    conn.close()
+    return jsonify({"filters": filters})
+
+
+def _filter_categories():
+    """The filter categories (key + label) in the same order /filterlist emits
+    them, but without touching the database for their values."""
+    return (
+        [{"key": col, "label": label} for col, label, _resolve in FILTER_COLUMNS]
+        + [{"key": col, "label": label} for col, label, _name in UID_FILTER_COLUMNS]
+    )
+
+
+@app.route("/filtertypes")
+def filtertypes():
+    """Just the filter categories, no values - a lightweight, DB-free placeholder
+    the UI can show instantly while /filterlist (which scans the whole table for
+    every distinct value) is still loading."""
+    return jsonify({"filters": _filter_categories()})
+
+
 @app.route("/killlog", methods=["POST"])
 def logakill():
     global clipdetails
@@ -1158,7 +1356,7 @@ if __name__ == '__main__':
     init_db()
     # Heal any rows the old save_clip_buffer death-race wrote with a bogus
     # name ("0") / unix-timestamp whereinclip before anything reads them.
-    repair_corrupted_clip_names()
+    # repair_corrupted_clip_names()
     # Recover any clip whose render was interrupted by a previous crash before
     # we start accepting new kills / recording new segments.
     threading.Thread(target=reconstruct_missing_clips, daemon=True).start()
