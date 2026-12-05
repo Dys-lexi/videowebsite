@@ -188,6 +188,32 @@ stateChanger.error();
 	let playingVideo: string | null = $state(null);
 	let videoEl: HTMLVideoElement | undefined = $state();
 
+	function persistVolume(node: HTMLVideoElement) {
+		try {
+			const savedVolume = localStorage.getItem('videoserve.volume');
+			if (savedVolume !== null) {
+				const volume = Number(savedVolume);
+				if (Number.isFinite(volume) && volume >= 0 && volume <= 1) node.volume = volume;
+			}
+			const savedMuted = localStorage.getItem('videoserve.muted');
+			if (savedMuted !== null) node.muted = savedMuted === 'true';
+		} catch {
+			// Playback still works when browser storage is unavailable.
+		}
+
+		function saveVolume() {
+			try {
+				localStorage.setItem('videoserve.volume', String(node.volume));
+				localStorage.setItem('videoserve.muted', String(node.muted));
+			} catch {
+				// Playback still works when browser storage is unavailable.
+			}
+		}
+
+		node.addEventListener('volumechange', saveVolume);
+		return { destroy: () => node.removeEventListener('volumechange', saveVolume) };
+	}
+
 	let modalVideoUrl = $derived(
 		playingVideo
 			? `${FRONTEND_URL}/video/${encodeURIComponent(playingVideo).replace(/%2F/g, '/')}`
@@ -375,7 +401,8 @@ stateChanger.error();
 							<!-- {console.log(video.duration)} -->
 							 {#await durationvars} <div class="duration hideme">{  "--:--"} </div>{:then duration}
 							 
-							<div class="duration hideme">{duration?.durations[video.name] ?? "--:--"} </div>
+							<!-- <div class="duration hideme">{duration?.durations[video.name] ?? "--:--"} </div> -->
+							<div class="duration counter hideme">{#each { length: video.count }, rank}<div class = "counterdotholder"><div class="counterdot" style = {`z-index: ${-rank}`}></div> </div>{/each}</div>
 							
 							{/await}
 						</button>
@@ -443,7 +470,7 @@ stateChanger.error();
 		<button class="close-modal" onclick={closeModal}>&times;</button>
 		{#if playingVideo}
 			<!-- svelte-ignore a11y_media_has_caption -->
-			<video bind:this={videoEl} src={modalVideoUrl} controls></video>
+			<video bind:this={videoEl} use:persistVolume src={modalVideoUrl} controls></video>
 		{/if}
 	</div>
 </div>

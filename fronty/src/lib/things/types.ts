@@ -5,5 +5,6 @@ export type Video = {
     id: number
     timetaken: number
     size: number
+    count: number
 };
 export type Coolfunfacts = Array<Record<string, number | string | boolean>> | null

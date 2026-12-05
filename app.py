@@ -669,6 +669,8 @@ def reconstruct_missing_clips():
             matches = _find_segments_for_clip(start_ts, end_ts)
             if not matches:
                 print(f"reconstruct: snippets no longer on disk for {name}, skipping")
+                if os.path.exists(VIDEOS_DIR / f"{name}.mp4"):
+                    os.remove(VIDEOS_DIR / f"{name}.mp4")
                 continue
             audio_paths = [s["path"] for s in matches]
             video_paths = [getvideo(p) for p in audio_paths]
@@ -889,12 +891,13 @@ def get_video_files_names(index,requestcount,filters=None):
     # in kill-rows applied over a GROUP BY name, which skipped ~half the clips.
     bound = ((neatthings[0] or 0) + 1) if index == -1 else index
     c.execute(
-        f"SELECT name, MIN(timestamp) AS timestamp, MIN(id) AS id FROM videos{where} "
+        f"SELECT name, MIN(timestamp) AS timestamp, MIN(id) AS id, COUNT(*) FROM videos{where} "
         f"GROUP BY name HAVING MIN(id) < ? ORDER BY MIN(id) DESC LIMIT ?",
         (*params, bound, requestcount),
     )
-    a = list(map(lambda x: {"url":x[0],"name":f"{x[0]}.mp4","timetaken":x[1],"id":x[2] },c.fetchall()))
+    a = list(map(lambda x: {"url":x[0],"name":f"{x[0]}.mp4","timetaken":x[1],"id":x[2],"count":x[3] },c.fetchall()))
     conn.close()
+    # print(list(map(lambda x: x["count"],a)))
     # Legacy on-disk fallback: pre-DB video files (older than the earliest DB
     # clip) are surfaced once an unfiltered page runs out of DB clips - i.e. once
     # keyset paging has walked past the oldest clip, so `a` is empty. With correct
@@ -1010,14 +1013,18 @@ def api_videos():
     return jsonify((result))
 
 
-@app.route('/videonames',methods = ["POST"])
+@app.route('/videonames',methods = ["POST","GET"])
 def api_videos_names():
     """Return a page of clip names, optionally filtered.
 
     Body: {"mostrecentindex": <id>, "<column>": <value|[values]|null>, ...}.
     Each recognised filter column (see /filterlist) narrows the results; a
     clip is returned when any one of its kills/deaths matches all filters."""
-    body = request.get_json()
+    if request.method != 'GET':
+        body = request.get_json()
+    else:
+        return  get_video_files_names(99999, 70000, None)
+    # print(get_video_files_names(body["mostrecentindex"], 200, body))
     return get_video_files_names(body["mostrecentindex"], 200, body)
 
 

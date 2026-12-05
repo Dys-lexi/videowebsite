@@ -267,6 +267,28 @@
         document.body.style.backgroundImage = `url(${bigCanvas.toDataURL()})`;
         document.body.style.backgroundRepeat = 'repeat';
 
+        const modalVideo = document.getElementById('modalVideo');
+        try {
+            const savedVolume = localStorage.getItem('videoserve.volume');
+            if (savedVolume !== null) {
+                const volume = Number(savedVolume);
+                if (Number.isFinite(volume) && volume >= 0 && volume <= 1) modalVideo.volume = volume;
+            }
+            const savedMuted = localStorage.getItem('videoserve.muted');
+            if (savedMuted !== null) modalVideo.muted = savedMuted === 'true';
+        } catch {
+            // Playback still works when browser storage is unavailable.
+        }
+
+        modalVideo.addEventListener('volumechange', () => {
+            try {
+                localStorage.setItem('videoserve.volume', String(modalVideo.volume));
+                localStorage.setItem('videoserve.muted', String(modalVideo.muted));
+            } catch {
+                // Playback still works when browser storage is unavailable.
+            }
+        });
+
         function playVideo(path) {
             const modal = document.getElementById('videoModal');
             const video = document.getElementById('modalVideo');
